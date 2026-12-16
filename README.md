@@ -15,7 +15,7 @@
 docker run -d --name file-transfer-assistant --restart unless-stopped --init \
   -p 4826:4826 -e ALLOW_REMOTE_SETUP=true \
   -v "$PWD/assistant-data:/data" \
-  ghcr.io/ccxxpa/file-transfer-assistant:1.3.0
+  ghcr.io/ccxxpa/file-transfer-assistant:1.4.0
 ```
 
 或使用 Compose：
@@ -32,6 +32,14 @@ docker compose up -d
 数据保存在 `./assistant-data`，升级时保留此目录。默认单文件上限 100 MB、总容量 5 GB；Compose 部署可将 `.env.example` 复制为 `.env` 后调整。另提供 `latest` 标签。
 
 设置中可选消息保留 7 / 30 / 90 / 180 / 365 天，默认关闭。到期消息每小时移入“最近删除”，再按回收站规则清空；恢复后重新计时。
+
+## 收藏与登录
+
+点消息下方的「收藏」，再从侧栏或手机导航进入「我的收藏」，可以搜索、复制、预览和下载。登录同一传输助手的设备共享收藏，附件只保存一份。
+
+自动清理旧消息和按日期删除都会跳过收藏。取消收藏后恢复原保留规则，已过期的消息可能在下次检查时移入最近删除。手动单条删除仍会移入最近删除，清空前恢复可保留星标。
+
+新登录有效期固定为 90 天，日常使用不会自动续期。升级前已登录的设备保留原到期时间，下次登录按 90 天计算。退出、清除浏览器数据或在其他设备修改密码会提前结束登录。
 
 ## 本地运行
 

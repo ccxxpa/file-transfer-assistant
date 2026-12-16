@@ -1,7 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const icon = (name) => `<i data-lucide="${name}"></i>`;
-const icons = () => window.lucide?.createIcons();
+const icon = (name) => window.assistantIcons[name];
 const escapeHtml = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -28,7 +27,9 @@ const storage = {
   set(key, value) {
     try {
       localStorage.setItem(`transfer-${key}`, value);
-    } catch {}
+    } catch (error) {
+      console.warn("本机存储不可用，设备信息和草稿可能无法保留。", error.name);
+    }
   },
 };
 function defaultName() {
@@ -53,12 +54,15 @@ const state = {
   query: "",
   messages: [],
   hasMore: false,
+  historyLimit: 120,
   stream: null,
   stats: {},
   queue: [],
   sending: false,
   active: false,
   refreshVersion: 0,
+  loading: false,
+  statsVersion: 0,
   pendingText: null,
   followBottom: true,
   purging: false,
@@ -112,6 +116,13 @@ async function api(url, options = {}) {
 }
 function showAuth() {
   state.active = false;
+  state.refreshVersion++;
+  state.statsVersion++;
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  pendingSync = null;
   state.stream?.close();
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   resetPasswordForm();
@@ -137,7 +148,6 @@ function showAuth() {
   $("password").placeholder = state.initialized
     ? "请输入访问密码"
     : "至少 8 位，建议使用较长的密码";
-  icons();
 }
 $("auth-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -171,7 +181,6 @@ $("toggle-password").addEventListener("click", () => {
     hidden ? "隐藏密码" : "显示密码",
   );
   $("toggle-password").innerHTML = icon(hidden ? "eye-off" : "eye");
-  icons();
 });
 function deviceIcon(name) {
   return /手机|iPhone|Android/.test(name)
@@ -196,9 +205,9 @@ async function openWorkspace() {
   $("device-name").value = state.deviceName;
   $("message-input").value = storage.get("draft") || "";
   updateSend();
-  await Promise.all([refreshMessages(true), refreshStats()]);
-  connect();
-  icons();
+  // Open the stream before reading the snapshot so a concurrent send cannot fall in the gap.
+  await connect();
+  if (state.active) await Promise.all([refreshMessages({ forceBottom: true }), refreshStats()]);
 }
 function connection(online, text) {
   $("connection-dot").classList.toggle("offline", !online);
@@ -218,53 +227,78 @@ function renderDevices(devices) {
       ? `${devices.length} 台设备在线 · 已同步`
       : "已连接 · 历史实时同步",
   );
-  icons();
 }
 let refreshTimer;
+let pendingSync;
 function connect() {
   state.stream?.close();
-  state.stream = new EventSource(
-    `/api/events?deviceId=${encodeURIComponent(state.deviceId)}`,
-  );
-  state.stream.onopen = () => {
+  const stream = new EventSource(`/api/events?deviceId=${encodeURIComponent(state.deviceId)}`);
+  state.stream = stream;
+  let resolveReady;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  const timeout = setTimeout(finishOpening, 1500);
+  let first = true;
+  function finishOpening() {
+    clearTimeout(timeout);
+    first = false;
+    resolveReady();
+  }
+  stream.onopen = () => {
     connection(true, "已连接 · 历史实时同步");
-    if (state.active) refreshAll();
+    if (!first) scheduleSync("all");
+    finishOpening();
   };
-  state.stream.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      if (data.type === "session-revoked") {
-        showAuth();
-        $("auth-error").textContent = "访问密码已修改，请使用新密码重新登录。";
-      } else if (data.type === "presence") renderDevices(data.devices);
-      else {
-        clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(refreshAll, 100);
-      }
-    } catch {}
+  stream.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    if (data.type === "session-revoked") {
+      showAuth();
+      $("auth-error").textContent = "访问密码已修改，请使用新密码重新登录。";
+    } else if (data.type === "presence") renderDevices(data.devices);
+    else if (data.type === "favorite") applyFavorite(data);
+    else if (data.type === "stats") scheduleSync("stats");
+    else scheduleSync(data.appended ? "append" : "all");
   };
-  state.stream.onerror = () => {
+  stream.onerror = () => {
+    finishOpening();
     connection(false, "连接中断，正在重连…");
     $("device-list").replaceChildren();
     $("device-count").textContent = "—";
   };
+  return ready;
 }
-async function refreshAll() {
+// Coalesce the HTTP acknowledgement and live event. A deletion always wins over an append.
+function scheduleSync(mode) {
   if (!state.active) return;
+  if (!pendingSync || mode === "all" || pendingSync === "stats") pendingSync = mode;
+  if (!refreshTimer) refreshTimer = setTimeout(flushSync, 32);
+}
+async function flushSync() {
+  refreshTimer = null;
+  if (!state.active || !pendingSync || state.loading || searchTimer) return;
+  const mode = pendingSync;
+  pendingSync = null;
   try {
-    await Promise.all([refreshMessages(), refreshStats()]);
+    await Promise.all([
+      mode !== "stats" && refreshMessages({ appended: mode === "append" }),
+      refreshStats(),
+    ]);
+    if (state.stream?.readyState === EventSource.OPEN && $("connection-dot").classList.contains("offline"))
+      connection(true, "已连接 · 历史实时同步");
   } catch (error) {
-    connection(
-      false,
-      error.status === 401 ? "请重新登录" : "暂时无法同步，正在重试…",
-    );
+    if (!state.active) return;
+    connection(false, "暂时无法同步，正在重试…");
+    clearTimeout(refreshTimer);
+    pendingSync = "all";
+    refreshTimer = setTimeout(flushSync, 3000);
   }
 }
 async function refreshStats() {
+  const version = ++state.statsVersion;
   const stats = await api("/api/stats");
+  if (version !== state.statsVersion) return;
   state.stats = stats;
   document.querySelectorAll("[data-count]").forEach((el) => {
-    el.textContent = stats[el.dataset.count] || 0;
+    el.textContent = stats[el.dataset.count];
   });
   $("storage-value").textContent = size(stats.usedBytes);
   $("storage-progress").value = (stats.usedBytes / stats.maxStorageBytes) * 100;
@@ -290,6 +324,7 @@ function queryParams() {
   const params = new URLSearchParams();
   if (["text", "image", "file"].includes(state.filter))
     params.set("kind", state.filter);
+  if (state.filter === "favorite") params.set("favorite", "1");
   if (state.filter === "trash") params.set("trash", "1");
   if (state.query) params.set("q", state.query);
   return params;
@@ -341,7 +376,7 @@ async function loadDatePreview() {
     const result = await api(`/api/messages/selection?${params}`);
     if (!$("date-delete-dialog").open || !state.active) return;
     state.datePreview = { ids: result.ids, deleted: true };
-    $("date-delete-count").textContent = result.ids.length ? `共 ${result.ids.length} 条记录 · 附件 ${size(result.bytes)}` : "这个日期范围内没有记录";
+    $("date-delete-count").textContent = result.ids.length ? `共 ${result.ids.length} 条记录 · 附件 ${size(result.bytes)}` : "这个日期范围内没有可删除的记录";
     $("date-delete-range").textContent = label;
     $("date-delete-note").textContent = result.ids.length
       ? "包含未加载的旧记录。确认后整批移入最近删除，清理前可恢复；附件仍占用空间。"
@@ -357,12 +392,12 @@ async function loadDatePreview() {
   }
 }
 async function openDateDelete(day = "") {
-  if (state.filter === "trash" || state.dateBusy) return;
+  if (["trash", "favorite"].includes(state.filter) || state.dateBusy) return;
   state.dateScope = queryParams().toString();
   $("date-delete-form").reset();
   $("date-delete-mode").value = day ? "day" : "before";
   $("date-delete-start").value = day;
-  $("date-delete-scope").textContent = `范围：${state.filter === "all" ? "全部消息" : $("view-title").textContent}${state.query ? `，搜索“${state.query}”` : ""}。按记录的发送日期批量删除。`;
+  $("date-delete-scope").textContent = `范围：${state.filter === "all" ? "全部消息" : $("view-title").textContent}${state.query ? `，搜索“${state.query}”` : ""}。按发送日期删除，自动跳过已收藏的消息。`;
   $("date-delete-zone").textContent = `日期与聊天记录一致，按当前设备时区（${Intl.DateTimeFormat().resolvedOptions().timeZone}）计算。`;
   resetDatePreview();
   $("date-delete-dialog").showModal();
@@ -407,7 +442,7 @@ $("date-delete-form").addEventListener("submit", async (event) => {
     succeeded = true;
     $("date-delete-dialog").close();
     toast(`已将 ${result.changedCount} 条记录移到最近删除`);
-    await refreshAll();
+    scheduleSync("all");
   } catch (error) {
     stale = error.status === 409;
     $("date-delete-error").textContent = stale ? "这些记录已在其他设备上发生变化，本次未作更改。请重新查看匹配记录后再确认。" : error.message;
@@ -423,53 +458,79 @@ $("date-delete-form").addEventListener("submit", async (event) => {
     if (succeeded && state.active) $("open-date-delete").focus();
   }
 });
-async function refreshMessages(forceBottom = false, earlier = false) {
+async function refreshMessages({ forceBottom = false, earlier = false, appended = false } = {}) {
+  if (!state.active) return;
+  if (appended && ["trash", "favorite"].includes(state.filter)) return;
   const version = ++state.refreshVersion;
-  const params = queryParams();
-  if (earlier && state.messages.length)
-    params.set("before", state.messages[0].id);
-  const container = $("messages");
-  const nearBottom =
-    container.scrollHeight - container.scrollTop - container.clientHeight < 160;
-  const priorHeight = container.scrollHeight;
-  const priorTop = container.scrollTop;
-  const previousLast = state.messages.at(-1)?.id;
-  let data = await api(`/api/messages?${params}`);
-  if (version !== state.refreshVersion) return;
-  // Keep previously loaded history in place when a live update arrives.
-  const anchor =
-    !earlier && !forceBottom && state.messages.length > 60
-      ? state.messages[0].id
-      : null;
-  if (anchor) {
-    while (data.hasMore && data.messages[0]?.id > anchor) {
-      const olderParams = queryParams();
-      olderParams.set("before", data.messages[0].id);
-      const older = await api(`/api/messages?${olderParams}`);
-      if (version !== state.refreshVersion) return;
-      data = {
-        messages: [...older.messages, ...data.messages],
-        hasMore: older.hasMore,
-      };
+  state.loading = true;
+  $("load-more").disabled = true;
+  $("messages").setAttribute("aria-busy", "true");
+  try {
+    const params = queryParams();
+    const previousLast = state.messages.at(-1)?.id;
+    const incremental = appended && previousLast !== undefined;
+    if (incremental) params.set("after", previousLast);
+    if (earlier) params.set("before", state.messages[0].id);
+    const data = await api(`/api/messages?${params}`);
+    if (version !== state.refreshVersion) return;
+    if (incremental) {
+      if (!data.messages.length) return;
+      while (data.hasMore) {
+        params.set("after", data.messages.at(-1).id);
+        const next = await api(`/api/messages?${params}`);
+        if (version !== state.refreshVersion) return;
+        data.messages.push(...next.messages);
+        data.hasMore = next.hasMore;
+      }
+    } else if (!earlier && !forceBottom && state.messages.length > 60) {
+      // Reconcile the loaded range on reconnect, restore or deletion.
+      const anchor = state.messages[0].id;
+      while (data.hasMore && data.messages[0].id > anchor) {
+        params.set("before", data.messages[0].id);
+        const older = await api(`/api/messages?${params}`);
+        if (version !== state.refreshVersion) return;
+        data.messages.unshift(...older.messages);
+        data.hasMore = older.hasMore;
+      }
+      if (data.messages.at(-1)?.id >= anchor && data.messages[0].id < anchor) {
+        data.messages = data.messages.filter((message) => message.id >= anchor);
+        data.hasMore = true;
+      }
     }
-    const omittedOlder = data.messages.some((message) => message.id < anchor);
-    data.messages = data.messages.filter((message) => message.id >= anchor);
-    data.hasMore = omittedOlder || data.hasMore;
-  }
-  state.hasMore = data.hasMore;
-  if (earlier) state.messages = [...data.messages, ...state.messages];
-  else state.messages = data.messages;
-  state.followBottom = !earlier && (forceBottom || nearBottom);
-  renderMessages();
-  if (earlier)
-    container.scrollTop = container.scrollHeight - priorHeight + priorTop;
-  else if (forceBottom || nearBottom) {
-    container.scrollTop = container.scrollHeight;
-    $("new-messages").hidden = true;
-  } else {
-    container.scrollTop = priorTop;
-    if (previousLast && state.messages.at(-1)?.id !== previousLast)
+    const container = $("messages");
+    const priorHeight = container.scrollHeight;
+    const priorTop = container.scrollTop;
+    const nearBottom = priorHeight - priorTop - container.clientHeight < 80;
+    let start = incremental ? state.messages.length : 0;
+    if (incremental) state.messages.push(...data.messages);
+    else {
+      state.hasMore = data.hasMore;
+      state.messages = earlier ? [...data.messages, ...state.messages] : data.messages;
+    }
+    // Keep an idle tab bounded without discarding the pages someone is reading.
+    if (forceBottom) state.historyLimit = 120;
+    if (earlier) state.historyLimit += data.messages.length;
+    if (incremental && nearBottom && state.messages.length > state.historyLimit) {
+      state.messages = state.messages.slice(-(state.historyLimit - 60));
+      state.hasMore = true;
+      start = 0;
+    }
+    state.followBottom = !earlier && (forceBottom || nearBottom);
+    renderMessages(start);
+    if (earlier)
+      container.scrollTop = container.scrollHeight - priorHeight + priorTop;
+    else if (state.followBottom) {
+      container.scrollTop = container.scrollHeight;
+      $("new-messages").hidden = true;
+    } else if (previousLast && state.messages.at(-1)?.id > previousLast)
       $("new-messages").hidden = false;
+  } finally {
+    if (version === state.refreshVersion) {
+      state.loading = false;
+      $("load-more").disabled = false;
+      $("messages").removeAttribute("aria-busy");
+      if (pendingSync) scheduleSync(pendingSync);
+    }
   }
 }
 function richText(text) {
@@ -495,50 +556,100 @@ function dateLabel(stamp) {
     day: "numeric",
   });
 }
-function renderMessages() {
-  let day = "";
-  $("message-list").innerHTML = state.messages
-    .map((message) => {
+const messageTime = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
+function messageMarkup(message) {
+  const own = message.deviceId === state.deviceId,
+    trash = state.filter === "trash";
+  const time = messageTime.format(message.createdAt);
+  let content;
+  const url = `/api/files/${message.id}`;
+  if (message.kind === "text")
+    content = `<div class="bubble">${richText(message.text)}</div>`;
+  else if (message.kind === "image" && !trash)
+    content = `<button class="image-card" data-action="preview" data-id="${message.id}" aria-label="预览 ${escapeHtml(message.fileName)}"><img src="${url}?preview=1" alt="${escapeHtml(message.fileName)}" loading="lazy"></button>`;
+  else {
+    const ext = (message.fileName?.split(".").pop() || "").slice(0, 6);
+    const type = /pdf/i.test(ext)
+      ? "pdf"
+      : /zip|rar|gz|7z/i.test(ext)
+        ? "archive"
+        : "";
+    const tag = trash ? "div" : "button";
+    content = `<${tag} class="file-card" ${trash ? "" : `data-action="download" data-id="${message.id}"`}><span class="file-icon ${type}">${icon(message.kind === "image" ? "image" : "file-text")}<span>${escapeHtml(ext)}</span></span><span class="file-info"><strong>${escapeHtml(message.fileName)}</strong><span>${size(message.size)}${trash ? " · 已删除" : " · 已保存"}</span></span>${trash ? "" : icon("arrow-down-to-line")}</${tag}>`;
+  }
+  const actions = trash
+    ? `<button data-action="restore" data-id="${message.id}">${icon("archive-restore")}恢复</button>`
+    : `${message.kind === "text" ? `<button data-action="copy" data-id="${message.id}">${icon("copy")}复制</button>` : `<a href="${url}" download>${icon("download")}下载</a>`}
+      <button data-action="favorite" data-id="${message.id}" aria-pressed="${message.favorite}" title="${message.favorite ? "取消收藏" : "收藏"}">${icon("star")}<span>${favoriteLabel(message.favorite)}</span></button>
+      <button data-action="delete" data-id="${message.id}">${icon("trash-2")}删除</button>`;
+  return `<article class="message ${own ? "own" : ""} ${trash ? "trash" : ""}" data-message-id="${message.id}"><div class="message-avatar">${icon(deviceIcon(message.deviceName))}</div><div class="message-body"><div class="message-meta"><span>${escapeHtml(message.deviceName)}</span><time datetime="${new Date(message.createdAt).toISOString()}">${time}</time></div>${content}<div class="message-actions">${actions}</div></div></article>`;
+}
+function favoriteLabel(favorite) {
+  if (!favorite) return "收藏";
+  return state.filter === "favorite" ? "取消收藏" : "已收藏";
+}
+function setFavoriteButton(button, favorite) {
+  if (button.getAttribute("aria-pressed") === String(favorite)) return;
+  button.querySelector("span").textContent = favoriteLabel(favorite);
+  button.setAttribute("aria-pressed", String(favorite));
+  button.title = favorite ? "取消收藏" : "收藏";
+}
+function applyFavorite({ id, favorite }) {
+  const message = state.messages.find((m) => m.id === id);
+  if (message && state.filter !== "trash") {
+    message.favorite = favorite;
+    message.savingFavorite = false;
+    setFavoriteButton($("message-list").querySelector(`[data-action="favorite"][data-id="${id}"]`), favorite);
+  }
+  // A newly starred record can be anywhere in the filtered timeline.
+  scheduleSync(state.filter === "favorite" || state.loading ? "all" : "stats");
+}
+function renderMessages(start = 0) {
+  const list = $("message-list");
+  const favorites = state.filter === "favorite";
+  const allowCleanup = !favorites && state.filter !== "trash";
+  // Message contents are immutable. Keep existing nodes, image decodes and text selections.
+  const existing = new Set();
+  if (!start) {
+    const keep = new Set(state.messages.map((m) => m.id));
+    for (const node of [...list.children]) {
+      const id = Number(node.dataset.messageId);
+      if (keep.has(id)) existing.add(id);
+      else node.remove();
+    }
+  }
+  let cursor = start ? null : list.firstElementChild;
+  let day = start ? localDateValue(new Date(state.messages[start - 1].createdAt)) : "";
+  let html = "";
+  for (let index = start; index < state.messages.length; index++) {
+    const message = state.messages[index];
+    const date = localDateValue(new Date(message.createdAt));
+    if (date !== day) {
+      day = date;
       const label = dateLabel(message.createdAt);
-      const divider = day !== label
-        ? `<div class="date-divider"><span>${label}</span>${state.filter !== "trash" ? `<button type="button" class="date-delete-shortcut" data-delete-date="${localDateValue(new Date(message.createdAt))}" aria-label="删除 ${escapeHtml(label)} 的记录">删除这天</button>` : ""}</div>` : "";
-      day = label;
-      const own = message.deviceId === state.deviceId,
-        trash = state.filter === "trash";
-      const time = new Date(message.createdAt).toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      });
-      let content;
-      const url = `/api/files/${message.id}`;
-      if (message.kind === "text")
-        content = `<div class="bubble">${richText(message.text)}</div>`;
-      else if (message.kind === "image" && !trash)
-        content = `<button class="image-card" data-action="preview" data-id="${message.id}" aria-label="预览 ${escapeHtml(message.fileName)}"><img src="${url}?preview=1" alt="${escapeHtml(message.fileName)}" loading="lazy"></button>`;
-      else {
-        const ext = (message.fileName?.split(".").pop() || "").slice(0, 6);
-        const type = /pdf/i.test(ext)
-          ? "pdf"
-          : /zip|rar|gz|7z/i.test(ext)
-            ? "archive"
-            : "";
-        const tag = trash ? "div" : "button";
-        content = `<${tag} class="file-card" ${trash ? "" : `data-action="download" data-id="${message.id}"`}><span class="file-icon ${type}">${icon(message.kind === "image" ? "image" : "file-text")}<span>${escapeHtml(ext)}</span></span><span class="file-info"><strong>${escapeHtml(message.fileName)}</strong><span>${size(message.size)}${trash ? " · 已删除" : " · 已保存"}</span></span>${trash ? "" : icon("arrow-down-to-line")}</${tag}>`;
-      }
-      let actions = trash
-        ? `<button data-action="restore" data-id="${message.id}">${icon("archive-restore")}恢复</button>`
-        : `${message.kind === "text" ? `<button data-action="copy" data-id="${message.id}">${icon("copy")}复制</button>` : `<a href="${url}" download>${icon("download")}下载</a>`}<button data-action="delete" data-id="${message.id}">${icon("trash-2")}删除</button>`;
-      return `${divider}<article class="message ${own ? "own" : ""} ${trash ? "trash" : ""}" data-message-id="${message.id}"><div class="message-avatar">${icon(deviceIcon(message.deviceName))}</div><div class="message-body"><div class="message-meta"><span>${escapeHtml(message.deviceName)}</span><time datetime="${new Date(message.createdAt).toISOString()}">${time}</time></div>${content}<div class="message-actions">${actions}</div></div></article>`;
-    })
-    .join("");
+      html += `<div class="date-divider"><span>${label}</span>${allowCleanup ? `<button type="button" class="date-delete-shortcut" data-delete-date="${date}" aria-label="删除 ${label} 的记录">删除这天</button>` : ""}</div>`;
+    }
+    if (!existing.has(message.id)) {
+      html += messageMarkup(message);
+      continue;
+    }
+    if (html) cursor.insertAdjacentHTML("beforebegin", html);
+    html = "";
+    if (state.filter !== "trash") setFavoriteButton(cursor.querySelector('[data-action="favorite"]'), message.favorite);
+    cursor = cursor.nextElementSibling;
+  }
+  if (html) list.insertAdjacentHTML("beforeend", html);
   $("load-more").hidden = !state.hasMore;
   $("empty").hidden = !!state.messages.length;
   const filtered = state.filter !== "all" || state.query;
+  if (!state.messages.length) $("empty").querySelector(".empty-icon").innerHTML = icon(favorites ? "star" : "folder-up");
   $("empty-title").textContent = state.query
     ? "没有找到相关记录"
     : state.filter === "trash"
       ? "最近删除是空的"
+      : favorites ? "还没有收藏"
       : filtered
         ? "这里还没有记录"
         : "给自己发点什么";
@@ -546,41 +657,39 @@ function renderMessages() {
     ? "换个关键词试试，可以搜索文字内容和文件名。"
     : state.filter === "trash"
       ? "删除的记录会先放到这里，方便找回。"
+      : favorites ? "点消息下方的星标，收藏文字、图片或文件。\n自动清理和按日期删除都会跳过收藏。"
       : filtered
         ? "发送的内容会自动归类到这里。"
         : "一段文字、一张截图，或一个文件。\n从这里开始，在你的设备之间流转。";
   $("empty-description").style.whiteSpace = "pre-line";
   $("empty-tips").hidden = filtered;
   $("search-summary").hidden = !state.query;
-  $("search-summary").textContent =
-    `搜索“${state.query}” · ${state.messages.length}${state.hasMore ? "+" : ""} 条记录`;
-  $("open-date-delete").hidden = state.filter === "trash";
-  icons();
-  $("message-list")
-    .querySelectorAll("img")
-    .forEach((image) => {
-      image.addEventListener(
-        "error",
-        () => {
-          image.alt = "图片暂时无法加载，请使用下载按钮重试";
-        },
-        { once: true },
-      );
-      image.addEventListener(
-        "load",
-        () => {
-          if (state.followBottom)
-            $("messages").scrollTop = $("messages").scrollHeight;
-        },
-        { once: true },
-      );
-    });
+  $("search-result").textContent =
+    `“${state.query}” · ${state.messages.length}${state.hasMore ? "+" : ""} 条记录`;
+  $("open-date-delete").hidden = !allowCleanup;
 }
+$("message-list").addEventListener("error", (event) => {
+  if (event.target.matches("img")) event.target.alt = "图片暂时无法加载，请使用下载按钮重试";
+}, true);
+$("message-list").addEventListener("load", (event) => {
+  if (event.target.matches("img") && state.followBottom)
+    $("messages").scrollTop = $("messages").scrollHeight;
+}, true);
 async function selectFilter(filter) {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  state.query = $("search").value.trim();
   state.filter = filter;
   state.messages = [];
   state.hasMore = false;
-  renderMessages();
+  $("message-list").replaceChildren();
+  $("empty").hidden = $("load-more").hidden = $("new-messages").hidden = true;
+  $("open-date-delete").hidden = ["favorite", "trash"].includes(filter);
+  $("back-to-chat").hidden = filter !== "favorite";
+  $("messages").classList.toggle("favorites-view", filter === "favorite");
+  $("messages").setAttribute("aria-label", filter === "favorite" ? "我的收藏" : "聊天记录");
+  $("search").placeholder = filter === "favorite" ? "搜索收藏" : "搜索消息、文件";
+  $("search").setAttribute("aria-label", $("search").placeholder);
   document.querySelectorAll("[data-filter]").forEach((el) => {
     const active = el.dataset.filter === filter;
     el.classList.toggle("active", active);
@@ -588,6 +697,7 @@ async function selectFilter(filter) {
   });
   const labels = {
     all: "文件传输助手",
+    favorite: "我的收藏",
     text: "文字与链接",
     image: "图片",
     file: "文件",
@@ -595,11 +705,11 @@ async function selectFilter(filter) {
   };
   $("view-title").textContent = labels[filter];
   $("history-note").hidden = filter !== "trash";
-  $("composer").hidden = filter === "trash";
+  $("composer").hidden = filter === "trash" || filter === "favorite";
   $("trash-bottom").hidden = filter !== "trash";
   closeSidebar();
   try {
-    await refreshMessages(true);
+    await refreshMessages({ forceBottom: true });
   } catch (error) {
     toast(error.message, true);
   }
@@ -609,33 +719,28 @@ document
   .forEach((button) =>
     button.addEventListener("click", () => selectFilter(button.dataset.filter)),
   );
-for (const id of ["chat-button", "home-button"])
+for (const id of ["chat-button", "home-button", "back-to-chat"])
   $(id).addEventListener("click", () => {
     $("search").value = "";
-    state.query = "";
+    document.querySelector(".chat-header").classList.remove("searching");
     selectFilter("all");
   });
 $("load-more").addEventListener("click", async () => {
-  $("load-more").disabled = true;
   try {
-    await refreshMessages(false, true);
+    await refreshMessages({ earlier: true });
   } catch (error) {
     toast(error.message, true);
-  } finally {
-    $("load-more").disabled = false;
   }
 });
 let searchTimer;
 $("search").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  state.query = $("search").value.trim();
-  state.messages = [];
-  state.hasMore = false;
-  state.refreshVersion++;
-  renderMessages();
-  searchTimer = setTimeout(() => {
-    refreshMessages(true).catch((error) => toast(error.message, true));
-  }, 220);
+  searchTimer = setTimeout(() => selectFilter(state.filter), 200);
+});
+$("clear-search").addEventListener("click", () => {
+  $("search").value = "";
+  selectFilter(state.filter);
+  $("search").focus();
 });
 $("search-toggle").addEventListener("click", () => {
   document.querySelector(".chat-header").classList.toggle("searching");
@@ -664,7 +769,9 @@ async function copyText(text) {
       await navigator.clipboard.writeText(text);
       toast("已复制");
       return;
-    } catch {}
+    } catch (error) {
+      console.warn("剪贴板写入失败，改用选区复制。", error.name);
+    }
   }
   // 局域网 HTTP 没有 Clipboard API；在点击事件内直接尝试兼容复制。
   if (copyTextWithSelection(text)) {
@@ -719,7 +826,17 @@ $("message-list").addEventListener("click", async (event) => {
   );
   if (!message) return;
   try {
-    if (button.dataset.action === "copy") await copyText(message.text);
+    if (button.dataset.action === "favorite") {
+      button.disabled = true;
+      message.savingFavorite = true;
+      const result = await api(`/api/messages/${message.id}`, {
+        method: "PATCH", body: JSON.stringify({ favorite: !message.favorite }),
+      });
+      // A later change may have arrived on the stream before this response.
+      if (message.savingFavorite) applyFavorite(result);
+      if (message.favorite === result.favorite)
+        toast(result.favorite ? "已加入我的收藏" : "已取消收藏");
+    } else if (button.dataset.action === "copy") await copyText(message.text);
     else if (button.dataset.action === "download") download(message.id);
     else if (button.dataset.action === "preview") {
       $("preview-image").src = `/api/files/${message.id}?preview=1`;
@@ -733,15 +850,26 @@ $("message-list").addEventListener("click", async (event) => {
         method: "PATCH",
         body: JSON.stringify({ deleted }),
       });
-      await refreshAll();
-      toast(deleted ? "已移到最近删除，可随时恢复" : "已恢复到聊天记录");
+      scheduleSync("all");
+      toast(deleted ? "已移到最近删除，清理前可恢复" : "已恢复到聊天记录");
     }
   } catch (error) {
     toast(error.message, true);
   } finally {
+    if (button.dataset.action === "favorite") message.savingFavorite = false;
     button.disabled = false;
   }
 });
+function showSentMessage() {
+  if (state.filter !== "all" || state.query || searchTimer) {
+    $("search").value = "";
+    selectFilter("all");
+    scheduleSync("stats");
+  } else {
+    $("messages").scrollTop = $("messages").scrollHeight;
+    scheduleSync("append");
+  }
+}
 function updateSend() {
   $("send-button").disabled =
     state.sending ||
@@ -854,12 +982,7 @@ $("composer").addEventListener("submit", async (event) => {
         storage.set("draft", "");
       }
       state.pendingText = null;
-      if (state.filter !== "all" || state.query) {
-        state.query = "";
-        $("search").value = "";
-        await selectFilter("all");
-      } else await refreshMessages(true);
-      await refreshStats();
+      showSentMessage();
     } catch (error) {
       toast(error.message, true);
     } finally {
@@ -898,14 +1021,16 @@ function addFiles(files) {
   updateSend();
   if (compactLayout.matches) toggleAttachments(false);
 }
+function uploadStatus(item) {
+  return item.percent >= 100 ? "正在保存…" : `正在上传 ${item.percent}%`;
+}
 function renderQueue() {
   $("upload-queue").innerHTML = state.queue
     .map(
       (item) =>
-        `<div class="queue-item ${item.status === "error" ? "error" : ""}">${icon(item.file.type.startsWith("image/") ? "image" : "file")}<div class="queue-text"><strong title="${escapeHtml(item.file.name)}">${escapeHtml(item.file.name)}</strong><span>${item.status === "uploading" ? (item.percent >= 100 ? "正在保存…" : `正在上传 ${item.percent}%`) : item.status === "error" ? escapeHtml(item.error) : `${size(item.file.size)} · 等待发送`}</span></div><button type="button" class="icon-button" data-queue-action="${item.status === "error" ? "retry" : "remove"}" data-id="${item.id}" aria-label="${item.status === "error" ? "重试上传" : "移除文件"}" title="${item.status === "error" ? "重试上传" : "移除文件"}">${icon(item.status === "error" ? "rotate-cw" : "x")}</button>${item.status === "uploading" ? `<progress value="${item.percent}" max="100" aria-label="上传进度"></progress>` : ""}</div>`,
+        `<div class="queue-item ${item.status === "error" ? "error" : ""}">${icon(item.file.type.startsWith("image/") ? "image" : "file")}<div class="queue-text"><strong title="${escapeHtml(item.file.name)}">${escapeHtml(item.file.name)}</strong><span>${item.status === "uploading" ? uploadStatus(item) : item.status === "error" ? escapeHtml(item.error) : `${size(item.file.size)} · 等待发送`}</span></div><button type="button" class="icon-button" data-queue-action="${item.status === "error" ? "retry" : "remove"}" data-id="${item.id}" aria-label="${item.status === "error" ? "重试上传" : "移除文件"}" title="${item.status === "error" ? "重试上传" : "移除文件"}">${icon(item.status === "error" ? "rotate-cw" : "x")}</button>${item.status === "uploading" ? `<progress value="${item.percent}" max="100" aria-label="上传进度"></progress>` : ""}</div>`,
     )
     .join("");
-  icons();
 }
 let queueRunning = false;
 async function processQueue() {
@@ -920,12 +1045,7 @@ async function processQueue() {
       try {
         await uploadFile(item);
         item.status = "done";
-        await refreshStats();
-        if (state.filter !== "all" || state.query) {
-          state.query = "";
-          $("search").value = "";
-          await selectFilter("all");
-        } else await refreshMessages(true);
+        showSentMessage();
       } catch (error) {
         if (item.status !== "cancelled") {
           item.status = "error";
@@ -955,7 +1075,10 @@ function uploadFile(item) {
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) {
         item.percent = Math.round((event.loaded / event.total) * 100);
-        renderQueue();
+        const row = $("upload-queue").querySelector(`[data-id="${item.id}"]`)?.closest(".queue-item");
+        if (!row) return;
+        row.querySelector("progress").value = item.percent;
+        row.querySelector(".queue-text span").textContent = uploadStatus(item);
       }
     };
     xhr.onload = () => {
@@ -1054,7 +1177,7 @@ document.addEventListener("drop", (event) => {
   $("drop-zone").hidden = true;
   const files = [...event.dataTransfer.files];
   if (files.length) {
-    if (state.filter === "trash") selectFilter("all");
+    if ($("composer").hidden) selectFilter("all");
     addFiles(files);
   }
 });
@@ -1186,7 +1309,7 @@ $("message-retention-form").addEventListener("submit", async (event) => {
     });
     state.stats.messageRetentionDays = settings.messageRetentionDays;
     $("message-retention-feedback").textContent = days
-      ? `已保存。下次检查会将满 ${days} 天的消息移入“最近删除”。`
+      ? `已保存。下次检查会将满 ${days} 天且未收藏的消息移入“最近删除”。`
       : "已关闭自动删除旧消息。已移入最近删除的内容仍按回收站规则处理。";
   } catch (error) {
     $("message-retention-error").textContent = error.message;
@@ -1257,7 +1380,7 @@ $("empty-trash-form").addEventListener("submit", async (event) => {
     const message = `已清空 ${result.deletedCount} 条记录。${result.pendingFiles ? "部分附件尚未释放空间，服务会自动重试。" : ""}`;
     if ($("settings-dialog").open) $("cleanup-feedback").textContent = message;
     else toast(message);
-    await refreshAll();
+    scheduleSync("all");
   } catch (error) {
     stale = error.status === 409;
     $("empty-trash-error").textContent = stale
@@ -1350,16 +1473,19 @@ document.addEventListener("keydown", (event) => {
     $("search").focus();
   }
   if (event.key === "Escape") {
+    if (event.target === $("search") && !$("search").value) {
+      document.querySelector(".chat-header").classList.remove("searching");
+      if (compactLayout.matches) $("search-toggle").focus();
+    }
     closeSidebar();
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.active) refreshAll();
+  if (!document.hidden && state.active) scheduleSync("all");
 });
 window.addEventListener("online", () => {
   if (state.active) {
-    connect();
-    refreshAll();
+    connect().then(() => scheduleSync("all"));
   }
 });
 window.addEventListener("beforeunload", (event) => {
@@ -1369,7 +1495,8 @@ window.addEventListener("beforeunload", (event) => {
   }
 });
 async function boot() {
-  icons();
+  for (const placeholder of document.querySelectorAll("[data-lucide]"))
+    placeholder.outerHTML = icon(placeholder.dataset.lucide);
   try {
     const status = await api("/api/status");
     state.initialized = status.initialized;

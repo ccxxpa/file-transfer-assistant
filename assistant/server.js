@@ -1,4 +1,5 @@
 import express from "express";
+import { icons } from "lucide";
 import multer from "multer";
 import { rateLimit } from "express-rate-limit";
 import { DatabaseSync } from "node:sqlite";
@@ -23,6 +24,25 @@ import path from "node:path";
 import { unlink as removeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
+// Only ship SVG markup for the icons the assistant actually uses.
+const iconNames = `
+  archive-restore arrow-down arrow-down-to-line arrow-right arrow-up calendar-minus
+  clipboard-paste copy database download ellipsis eye eye-off file file-text folder-up
+  hard-drive image laptop lock-keyhole log-out message-square messages-square monitor
+  mouse-pointer-2 panel-left paperclip plus rotate-cw search send settings-2 smartphone
+  star tablet trash-2 type upload x
+`.trim().split(/\s+/);
+const iconMarkup = Object.fromEntries(iconNames.map((name) => {
+  const key = name.replace(/(^|-)(.)/g, (_, prefix, char) => char.toUpperCase());
+  const body = icons[key].map(([tag, attrs]) => {
+    const attributes = Object.entries(attrs).map(([k, v]) => `${k}="${v}"`).join(" ");
+    return `<${tag} ${attributes}/>`;
+  }).join("");
+  return [name, `<svg class="lucide lucide-${name}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`];
+}));
+const iconScript = `window.assistantIcons = ${JSON.stringify(iconMarkup)};`;
+
+const sessionLifetimeMs = 90 * 864e5;
 const hashPassword = promisify(scrypt);
 const root = path.dirname(fileURLToPath(import.meta.url));
 const asyncRoute = (fn) => (req, res, next) =>
@@ -59,7 +79,14 @@ export function createAssistant({
   db.exec(`CREATE TABLE IF NOT EXISTS pending_deletions (
     file_key TEXT PRIMARY KEY, size INTEGER NOT NULL
   );`);
-  if (!db.prepare("PRAGMA table_info(messages)").all().some((column) => column.name === "restored_at"))
+  const columns = new Set(db.prepare("PRAGMA table_info(messages)").all().map((column) => column.name));
+  if (!columns.has("favorite"))
+    db.exec("ALTER TABLE messages ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0");
+  db.exec(`CREATE INDEX IF NOT EXISTS messages_favorites ON messages(id)
+    WHERE deleted_at IS NULL AND favorite = 1`);
+  // Count types and sum attachment sizes without reading the message bodies.
+  db.exec(`CREATE INDEX IF NOT EXISTS messages_summary ON messages(deleted_at, kind, favorite, size)`);
+  if (!columns.has("restored_at"))
     db.exec("ALTER TABLE messages ADD COLUMN restored_at INTEGER");
   db.exec(`CREATE INDEX IF NOT EXISTS messages_expiry
     ON messages(COALESCE(restored_at, created_at)) WHERE deleted_at IS NULL`);
@@ -124,14 +151,15 @@ export function createAssistant({
     if (closed) return;
     const messageDays = messageRetentionDays();
     const archivedCount = messageDays ? Number(db.prepare(`UPDATE messages SET deleted_at=?
-      WHERE deleted_at IS NULL AND COALESCE(restored_at, created_at) <= ?`)
+      WHERE deleted_at IS NULL AND favorite = 0 AND COALESCE(restored_at, created_at) <= ?`)
       .run(now, now - messageDays * 864e5).changes) : 0;
     const days = retentionDays();
     const deletedCount = days ? enqueuePurge(now - days * 864e5) : 0;
     await flushDeletedFiles();
     if (closed) return;
     db.prepare("INSERT OR REPLACE INTO settings VALUES ('last_cleanup_at', ?)").run(String(now));
-    broadcast({ type: "change" });
+    if (archivedCount || deletedCount) broadcast({ type: "change" });
+    else broadcast({ type: "stats" });
     return { archivedCount, deletedCount, pendingFiles: pendingFiles() };
   }
   const publicMessage = (row) => ({
@@ -145,6 +173,7 @@ export function createAssistant({
     size: row.size,
     createdAt: row.created_at,
     deletedAt: row.deleted_at,
+    favorite: Boolean(row.favorite),
   });
   const app = express();
   app.disable("x-powered-by");
@@ -193,13 +222,13 @@ export function createAssistant({
     const token = randomBytes(32).toString("hex");
     db.prepare("INSERT INTO sessions VALUES (?, ?)").run(
       digest(token),
-      Date.now() + 30 * 864e5,
+      Date.now() + sessionLifetimeMs,
     );
     res.cookie("assistant_session", token, {
       httpOnly: true,
       sameSite: "strict",
       secure: req.secure,
-      maxAge: 30 * 864e5,
+      maxAge: sessionLifetimeMs,
       path: "/",
     });
   }
@@ -324,8 +353,8 @@ export function createAssistant({
     ).values(),
   ];
   const broadcast = (event) => {
-    for (const response of streams.keys())
-      response.write(`data: ${JSON.stringify(event)}\n\n`);
+    const data = `data: ${JSON.stringify(event)}\n\n`;
+    for (const response of streams.keys()) response.write(data);
   };
   app.get("/api/events", auth, (req, res) => {
     const { deviceId } = req.query;
@@ -383,7 +412,9 @@ export function createAssistant({
   app.get("/api/stats", auth, (req, res) => {
     const counts = db
       .prepare(
-        `SELECT COUNT(*) AS total, SUM(kind='text') AS text, SUM(kind='image') AS image, SUM(kind='file') AS file FROM messages WHERE deleted_at IS NULL`,
+        `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE favorite=1) AS favorite,
+          COUNT(*) FILTER (WHERE kind='text') AS text, COUNT(*) FILTER (WHERE kind='image') AS image,
+          COUNT(*) FILTER (WHERE kind='file') AS file FROM messages WHERE deleted_at IS NULL`,
       )
       .get();
     res.json({
@@ -426,7 +457,7 @@ export function createAssistant({
       db.exec("ROLLBACK");
       throw error;
     }
-    broadcast({ type: "change" });
+    broadcast({ type: "stats" });
     res.json({ trashRetentionDays: retentionDays(), messageRetentionDays: messageRetentionDays() });
   });
   app.get("/api/trash/preview", auth, (req, res) => res.json(trashSnapshot()));
@@ -446,6 +477,7 @@ export function createAssistant({
       query.trash === "1" ? "deleted_at IS NOT NULL" : "deleted_at IS NULL",
     ];
     const params = [];
+    if (query.favorite === "1") conditions.push("favorite = 1");
     if (["text", "image", "file"].includes(query.kind)) {
       conditions.push("kind = ?");
       params.push(query.kind);
@@ -482,6 +514,7 @@ export function createAssistant({
   }
   app.get("/api/messages/selection", auth, (req, res) => {
     const { conditions, params } = messageFilter(req.query);
+    if (req.query.trash !== "1") conditions.push("favorite = 0");
     // Preview matching IDs and total attachment size without loading message bodies.
     const rows = db.prepare(`SELECT id, size FROM messages WHERE ${conditions.join(" AND ")} ORDER BY id LIMIT 10001`).all(...params);
     if (rows.length > 10000)
@@ -495,13 +528,14 @@ export function createAssistant({
       return fail(res, 400, "请重新查看匹配记录后重试，一次最多处理 10000 条。");
     const selected = [...new Set(ids)];
     const encoded = JSON.stringify(selected);
-    const condition = `id IN (SELECT value FROM json_each(?)) AND deleted_at IS ${deleted ? "NULL" : "NOT NULL"}`;
+    const eligible = deleted ? "deleted_at IS NULL AND favorite = 0" : "deleted_at IS NOT NULL";
+    const condition = `id IN (SELECT value FROM json_each(?)) AND ${eligible}`;
     db.exec("BEGIN IMMEDIATE");
     try {
       const available = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${condition}`).get(encoded).n;
       if (available !== selected.length) {
         db.exec("ROLLBACK");
-        return fail(res, 409, "部分记录已被删除或恢复，本次未作更改。请重新查看匹配记录后再确认。");
+        return fail(res, 409, "部分记录已被收藏、删除或恢复，本次未作更改。请重新查看匹配记录后再确认。");
       }
       const now = Date.now();
       const result = deleted
@@ -518,17 +552,26 @@ export function createAssistant({
   app.get("/api/messages", auth, (req, res) => {
     const { conditions, params } = messageFilter(req.query);
     const before = Number(req.query.before);
+    const after = Number(req.query.after);
+    const incremental = req.query.after !== undefined;
+    if (incremental) {
+      if (!Number.isSafeInteger(after) || after <= 0 || req.query.before !== undefined)
+        return fail(res, 400, "消息起点无效，请刷新页面。");
+      conditions.push("id > ?");
+      params.push(after);
+    }
     if (Number.isSafeInteger(before) && before > 0) {
       conditions.push("id < ?");
       params.push(before);
     }
     const rows = db
       .prepare(
-        `SELECT * FROM messages WHERE ${conditions.join(" AND ")} ORDER BY id DESC LIMIT 61`,
+        `SELECT * FROM messages WHERE ${conditions.join(" AND ")} ORDER BY id ${incremental ? "ASC" : "DESC"} LIMIT 61`,
       )
       .all(...params);
+    const page = rows.slice(0, 60);
     res.json({
-      messages: rows.slice(0, 60).reverse().map(publicMessage),
+      messages: (incremental ? page : page.reverse()).map(publicMessage),
       hasMore: rows.length > 60,
     });
   });
@@ -575,7 +618,7 @@ export function createAssistant({
       row = db
         .prepare("SELECT * FROM messages WHERE id=?")
         .get(result.lastInsertRowid);
-      broadcast({ type: "change" });
+      broadcast({ type: "change", appended: row.id });
     }
     res.json(publicMessage(row));
   });
@@ -616,7 +659,9 @@ export function createAssistant({
           if (req.file)
             try {
               unlinkSync(req.file.path);
-            } catch {}
+            } catch (error) {
+              if (error.code !== "ENOENT") console.error("Aborted upload cleanup failed:", error.code);
+            }
           return;
         }
         next();
@@ -673,7 +718,7 @@ export function createAssistant({
         const row = db
           .prepare("SELECT * FROM messages WHERE id=?")
           .get(result.lastInsertRowid);
-        broadcast({ type: "change" });
+        broadcast({ type: "change", appended: row.id });
         res.json(publicMessage(row));
       } catch (error) {
         for (const file of [temp, target])
@@ -701,7 +746,17 @@ export function createAssistant({
       .prepare("SELECT * FROM messages WHERE id=?")
       .get(req.params.id);
     if (!row) return fail(res, 404, "这条记录不存在。");
-    if (typeof req.body.deleted !== "boolean")
+    if (typeof req.body?.favorite === "boolean" && req.body.deleted === undefined) {
+      if (row.deleted_at !== null)
+        return fail(res, 409, "这条记录已被删除，请先恢复再收藏。");
+      const { favorite } = req.body;
+      if (Boolean(row.favorite) !== favorite) {
+        db.prepare("UPDATE messages SET favorite=? WHERE id=?").run(Number(favorite), row.id);
+        broadcast({ type: "favorite", id: row.id, favorite });
+      }
+      return res.json({ id: row.id, favorite });
+    }
+    if (typeof req.body?.deleted !== "boolean" || req.body.favorite !== undefined)
       return fail(res, 400, "操作无效。");
     if (req.body.deleted && row.deleted_at === null)
       db.prepare("UPDATE messages SET deleted_at=? WHERE id=?").run(Date.now(), row.id);
@@ -711,9 +766,7 @@ export function createAssistant({
     res.json({ ok: true });
   });
   app.use("/api", (req, res) => fail(res, 404, "接口不存在。"));
-  app.get("/vendor/lucide.js", (req, res) =>
-    res.sendFile(path.join(root, "../node_modules/lucide/dist/umd/lucide.js")),
-  );
+  app.get("/vendor/lucide.js", (req, res) => res.type("js").send(iconScript));
   app.use(express.static(path.join(root, "public"), { etag: true, maxAge: 0 }));
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);

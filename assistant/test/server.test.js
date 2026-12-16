@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { createAssistant } from "../server.js";
 
-const password = "local-test-password-2026";
+const password = randomUUID();
 const fixturePng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
   "base64",
@@ -255,6 +255,36 @@ test("bulk operations require authentication, same origin, and a bounded valid I
   assert.equal(f.db().prepare("SELECT deleted_at FROM messages WHERE id=?").get(item.id).deleted_at, null);
 });
 
+test("setup, login and password changes set a fixed 90-day lifetime without extending earlier sessions", async (t) => {
+  const f = await fixture(t);
+  const lifetime = 90 * 86400000;
+  const issue = async (route, body) => {
+    const start = Date.now();
+    const response = await f.request(route, { method: "POST", body });
+    assert.equal(response.status, 200);
+    const header = response.headers.get("set-cookie");
+    assert.equal(Number(header.match(/Max-Age=(\d+)/)[1]), lifetime / 1000);
+    const expires = f.db().prepare("SELECT MAX(expires) AS expires FROM sessions").get().expires;
+    assert.ok(expires >= start + lifetime && expires <= Date.now() + lifetime);
+    f.cookie = header.split(";")[0];
+    return expires;
+  };
+  await issue("/api/setup", { password });
+  const originalExpiry = Date.now() + 12 * 86400000;
+  f.db().prepare("UPDATE sessions SET expires=?").run(originalExpiry);
+  await f.restart();
+  const status = await f.request("/api/stats");
+  assert.equal(status.status, 200);
+  assert.equal(status.headers.has("set-cookie"), false);
+  assert.equal(f.db().prepare("SELECT expires FROM sessions").get().expires, originalExpiry);
+  await issue("/api/login", { password });
+  const expires = await issue("/api/password", { currentPassword: password, newPassword: randomUUID() });
+  assert.equal((await f.request("/api/stats")).status, 200);
+  assert.equal(f.db().prepare("SELECT expires FROM sessions").get().expires, expires);
+  f.db().prepare("UPDATE sessions SET expires=?").run(Date.now());
+  assert.equal((await f.request("/api/stats")).status, 401);
+});
+
 test("password change verifies current password, revokes other sessions and SSE, and survives restart", async (t) => {
   const f = await fixture(t);
   await f.setup();
@@ -268,7 +298,7 @@ test("password change verifies current password, revokes other sessions and SSE,
   });
   const reader = events.body.getReader();
   await reader.read();
-  const nextPassword = "new-test-password-2026";
+  const nextPassword = randomUUID();
   const change = (currentPassword, newPassword, cookie = f.cookie) => f.request("/api/password", {
     method: "POST", body: { currentPassword, newPassword }, cookie,
   });
@@ -289,7 +319,7 @@ test("password change verifies current password, revokes other sessions and SSE,
   }
   assert.match(eventText, /session-revoked/);
   controller.abort();
-  await reader.cancel().catch(() => {});
+  await reader.cancel().catch((error) => { if (error.name !== "AbortError") throw error; });
   for (const cookie of [originalCookie, otherCookie])
     assert.equal((await f.request("/api/stats", { cookie })).status, 401);
   assert.equal(f.db().prepare("SELECT COUNT(*) AS n FROM sessions").get().n, 1);
@@ -492,6 +522,7 @@ test("existing databases migrate without expiring history or changing saved tras
       assert.equal(row.created_at, 1);
       assert.equal(row.deleted_at, null);
       assert.equal(row.restored_at, null);
+      assert.equal(row.favorite, 0);
       assert.equal(app.db.prepare("SELECT value FROM settings WHERE key='trash_retention_days'").get().value, "30");
     } finally { app.close(); }
   }
@@ -787,11 +818,16 @@ test("real-time events carry live device presence and message changes", async (t
   const reader = response.body.getReader();
   const first = await reader.read();
   assert.match(new TextDecoder().decode(first.value), /presence/);
-  await f.send("测试实时同步");
-  const change = await reader.read();
-  assert.match(new TextDecoder().decode(change.value), /change/);
+  const message = await f.send("测试实时同步");
+  const nextEvent = async () => {
+    const { value } = await reader.read();
+    return JSON.parse(new TextDecoder().decode(value).trim().slice("data: ".length));
+  };
+  assert.deepEqual(await nextEvent(), { type: "change", appended: message.id });
+  await favorite(f, message.id);
+  assert.deepEqual(await nextEvent(), { type: "favorite", id: message.id, favorite: true });
   controller.abort();
-  await reader.cancel().catch(() => {});
+  await reader.cancel().catch((error) => { if (error.name !== "AbortError") throw error; });
 });
 
 test("frontend assets served locally; secrets and data directories are not served", async (t) => {
@@ -813,4 +849,109 @@ test("frontend assets served locally; secrets and data directories are not serve
     readFileSync(new URL("../public/app.js", import.meta.url), "utf8"),
     /escapeHtml\(message\.fileName\)/,
   );
+});
+
+const favorite = (f, id, value = true) => f.request(`/api/messages/${id}`, {
+  method: "PATCH", body: { favorite: value },
+});
+const favorites = async (f, params = "") =>
+  (await f.request("/api/messages?favorite=1" + params)).json();
+
+test("favorites persist across restarts, support search and do not duplicate file storage", async (t) => {
+  const f = await fixture(t);
+  await f.setup();
+  const text = await f.send("常用链接 https://example.org");
+  const image = await (await f.upload(fixturePng, "照片.png", "image/png")).json();
+  const file = await (await f.upload("hello", "常用附件.txt")).json();
+  await f.send("常用但不收藏");
+  for (const m of [text, image, file]) {
+    assert.equal(m.favorite, false);
+    assert.deepEqual(await (await favorite(f, m.id)).json(), { id: m.id, favorite: true });
+  }
+  await favorite(f, file.id);
+  await f.restart();
+  const stats = await (await f.request("/api/stats")).json();
+  assert.equal(stats.total, 4);
+  assert.equal(stats.favorite, 3);
+  assert.equal(stats.usedBytes, file.size + image.size);
+  assert.deepEqual((await favorites(f, "&q=常用")).messages.map(m => m.id), [text.id, file.id]);
+  assert.deepEqual((await favorites(f, "&kind=image")).messages.map(m => m.id), [image.id]);
+  assert.equal((await favorites(f)).messages.every(m => m.favorite), true);
+  await favorite(f, text.id, false);
+  assert.deepEqual((await favorites(f)).messages.map(m => m.id), [image.id, file.id]);
+  assert.equal(await (await f.request(`/api/files/${file.id}`)).text(), "hello");
+});
+
+test("favorites skip automatic and date cleanup, including a stale batch, and survive manual restore", async (t) => {
+  const f = await fixture(t);
+  await f.setup();
+  const file = await (await f.upload("keep", "保存.txt")).json();
+  const other = await f.send("普通消息");
+  const now = Date.now();
+  f.db().prepare("UPDATE messages SET created_at=?").run(now - 10 * 864e5);
+  const preview = () => f.request(`/api/messages/selection?until=${now}`).then(r => r.json());
+  const original = await preview();
+  await favorite(f, file.id);
+  assert.equal((await batchMessages(f, original.ids)).status, 409);
+  assert.deepEqual(await preview(), { ids: [other.id], bytes: 0 });
+  await setMessageRetention(f, 7);
+  assert.equal((await f.cleanup(now)).archivedCount, 1);
+  assert.equal(await (await f.request(`/api/files/${file.id}`)).text(), "keep");
+  assert.equal((await trash(f, file.id)).status, 200);
+  assert.equal((await favorite(f, file.id, false)).status, 409);
+  assert.equal((await favorites(f)).messages.length, 0);
+  assert.equal((await (await f.request("/api/stats")).json()).favorite, 0);
+  assert.equal((await trash(f, file.id, false)).status, 200);
+  assert.equal((await favorites(f)).messages[0].id, file.id);
+  assert.equal((await f.cleanup(now + 9 * 864e5)).archivedCount, 0);
+  await favorite(f, file.id, false);
+  assert.equal((await f.cleanup(now + 9 * 864e5)).archivedCount, 1);
+});
+
+test("favorite changes require a session and one explicit boolean action", async (t) => {
+  const f = await fixture(t);
+  await f.setup();
+  const { id } = await f.send("保留");
+  const patch = (body, cookie) => f.request(`/api/messages/${id}`, { method: "PATCH", body, cookie });
+  assert.equal((await patch({ favorite: true }, "")).status, 401);
+  for (const body of [{ favorite: "true" }, { favorite: 1 }, { favorite: true, deleted: true }])
+    assert.equal((await patch(body)).status, 400);
+  assert.equal((await favorite(f, id + 1)).status, 404);
+  assert.equal((await favorites(f)).messages.length, 0);
+  assert.equal((await (await f.request("/api/stats")).json()).total, 1);
+});
+
+test("favorite pagination and incremental sync preserve order, including updates larger than a page", async (t) => {
+  const f = await fixture(t);
+  await f.setup();
+  const first = await f.send("start");
+  const ids = [];
+  for (let i = 0; i < 65; i++) {
+    const { id } = await f.send("增量" + i);
+    ids.push(id);
+    await favorite(f, id);
+  }
+  const page = await favorites(f);
+  assert.equal(page.hasMore, true);
+  assert.deepEqual(page.messages.map(m => m.id), ids.slice(-60));
+  assert.deepEqual((await favorites(f, "&before=" + page.messages[0].id)).messages.map(m => m.id), ids.slice(0,5));
+  const next = await favorites(f, "&after=" + first.id);
+  assert.equal(next.hasMore, true);
+  assert.deepEqual(next.messages.map(m => m.id), ids.slice(0,60));
+  const last = await favorites(f, "&after=" + next.messages.at(-1).id);
+  assert.equal(last.hasMore, false);
+  assert.deepEqual(last.messages.map(m => m.id), ids.slice(60));
+  for (const query of ["after=-1", "after=3&before=5", "after=bad"])
+    assert.equal((await f.request("/api/messages?" + query)).status, 400);
+});
+
+test("the compact Lucide response contains the static and dynamic UI icons", async (t) => {
+  const f = await fixture(t);
+  const html = await (await fetch(f.base)).text();
+  const script = await (await fetch(f.base + "/vendor/lucide.js")).text();
+  const markup = JSON.parse(script.slice("window.assistantIcons = ".length, -1));
+  const names = Array.from(html.matchAll(/data-lucide="([^"]+)"/g), (match) => match[1]);
+  names.push("tablet", "eye-off", "file-text", "arrow-down-to-line", "copy", "rotate-cw");
+  for (const name of names) assert.match(markup[name], /^<svg /, name);
+  assert.ok(Buffer.byteLength(script) < 20000);
 });

@@ -52,7 +52,11 @@ async function start(allowRemoteSetup, selectedImage = image) {
   const port = state.NetworkSettings.Ports["4826/tcp"][0].HostPort;
   base = `http://127.0.0.1:${port}`;
   for (let attempt = 0; attempt < 80; attempt++) {
-    try { if ((await request("/api/status")).ok) break; } catch {}
+    try {
+      if ((await request("/api/status")).ok) break;
+    } catch (error) {
+      if (attempt === 79) throw error;
+    }
     await delay(250);
   }
   assert.equal((await request("/api/status")).status, 200);
@@ -100,7 +104,7 @@ try {
     assert.equal((await (await request("/api/messages")).json()).messages.length, 2);
     assert.deepEqual(Buffer.from(await (await request(`/api/files/${attachment.id}`)).arrayBuffer()), bytes);
     report.upgradeFrom = upgradeFrom;
-    report.checks.push("Upgrading the same volume from 1.0.0 retains the original session, history and attachments.");
+    report.checks.push("Upgrading the same volume from the previous version retains the original session, history and attachments.");
   }
   report.sourceFiles = Object.fromEntries([
     "assistant/server.js", ...filesIn("assistant/public"), "package.json", "package-lock.json",
@@ -171,7 +175,9 @@ try {
   stop();
   report.stopMillisecondsWithSSE = Date.now() - stoppingAt;
   assert.ok(report.stopMillisecondsWithSSE < 10_000);
-  await reader.cancel().catch(() => {});
+  await reader.cancel().catch((error) => {
+    if (error.name !== "AbortError" && error.cause?.code !== "UND_ERR_SOCKET") throw error;
+  });
   await start(true);
   assert.equal((await (await request("/api/status")).json()).authenticated, true);
   const messages = await (await request("/api/messages")).json();
@@ -181,6 +187,12 @@ try {
   assert.equal((await request(`/api/files/${attachment.id}`, { auth: false })).status, 401);
   const login = await request("/api/login", { method: "POST", auth: false, body: { password: newPassword } });
   assert.equal(login.status, 200);
+  assert.equal(Number(login.headers.get("set-cookie").match(/Max-Age=(\d+)/)[1]), 7776000);
+  const star = await request(`/api/messages/${attachment.id}`, { method: "PATCH", body: { favorite: true } });
+  assert.equal(star.status, 200);
+  assert.deepEqual((await (await request("/api/messages?favorite=1")).json()).messages.map(m => m.id), [attachment.id]);
+  assert.ok(!(await (await request("/api/messages/selection")).json()).ids.includes(attachment.id));
+  report.checks.push("New logins last 90 days. Favorites are excluded from bulk deletion.");
   report.fileSHA256 = createHash("sha256").update(bytes).digest("hex");
   report.checks.push("Recreated container retains password, session, messages and byte-identical attachment in persistent volume.");
   report.checks.push("SSE closes gracefully on stop; container exits with code 0.");
@@ -200,6 +212,7 @@ try {
   assert.equal((await (await request("/api/stats")).json()).usedBytes, bytes.length);
   assert.equal(Number(docker("exec", name, "node", "-e", "console.log(require('node:fs').readdirSync('/data/files').length)")), 1);
   assert.deepEqual(Buffer.from(await (await request(`/api/files/${attachment.id}`)).arrayBuffer()), bytes);
+  assert.equal((await (await request("/api/stats")).json()).favorite, 1);
   report.checks.push("Cleanup policy persists across recreation; startup removes eight-day-old trash only under the seven-day policy and frees disk space.");
   for (const route of ["/", "/style.css", "/app.js", "/viewport.js", "/vendor/lucide.js"])
     assert.equal((await request(route)).status, 200);
